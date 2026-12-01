@@ -498,13 +498,13 @@ async fn handle_http_request(
             .unwrap_or(false);
         let has_conn_upgrade = req
             .headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| {
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| {
                 v.split(',')
                     .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
-            })
-            .unwrap_or(false);
+            });
         has_upgrade_ws && has_conn_upgrade
     };
 
@@ -515,8 +515,11 @@ async fn handle_http_request(
     };
 
     let mut headers_to_remove = Vec::new();
-    if let Some(conn_val) = req.headers().get(header::CONNECTION)
-        && let Ok(conn_str) = conn_val.to_str()
+    for conn_str in req
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
     {
         for name in conn_str.split(',') {
             let name = name.trim();
@@ -557,10 +560,16 @@ async fn handle_http_request(
         parts.headers.remove(header::CONNECTION);
     }
 
+    // Kourier trusts these from an internal peer, and Gate's pod IP is internal.
+    parts.headers.remove("x-forwarded-port");
+    parts.headers.remove("x-forwarded-client-cert");
     let proxy_headers: Vec<header::HeaderName> = parts
         .headers
         .keys()
-        .filter(|name| name.as_str().starts_with("proxy-"))
+        .filter(|name| {
+            let n = name.as_str();
+            n.starts_with("proxy-") || n.starts_with("x-envoy-")
+        })
         .cloned()
         .collect();
     for h in proxy_headers {
@@ -1854,6 +1863,15 @@ mod tests {
 
                 // Verify hop-by-hop stripped:
                 assert!(req.headers().get("x-custom-hop").is_none());
+                assert!(req.headers().get("x-second-hop").is_none());
+                assert!(req.headers().get("x-envoy-external-address").is_none());
+                assert!(
+                    req.headers()
+                        .get("x-envoy-upstream-rq-timeout-ms")
+                        .is_none()
+                );
+                assert!(req.headers().get("x-forwarded-port").is_none());
+                assert!(req.headers().get("x-forwarded-client-cert").is_none());
                 assert!(req.headers().get("keep-alive").is_none());
                 assert!(req.headers().get("proxy-auth").is_none());
                 assert!(req.headers().get(header::UPGRADE).is_none());
@@ -1930,6 +1948,12 @@ mod tests {
             "X-Real-IP: 198.51.100.1\r\n",
             "Connection: close, X-Custom-Hop\r\n",
             "X-Custom-Hop: hop-value\r\n",
+            "Connection: X-Second-Hop\r\n",
+            "X-Second-Hop: hop-value\r\n",
+            "X-Envoy-External-Address: 198.51.100.1\r\n",
+            "X-Envoy-Upstream-Rq-Timeout-Ms: 1\r\n",
+            "X-Forwarded-Port: 1\r\n",
+            "X-Forwarded-Client-Cert: Hash=spoofed\r\n",
             "Keep-Alive: timeout=5\r\n",
             "Proxy-Auth: secret\r\n",
             "Upgrade: bogus\r\n\r\n"
