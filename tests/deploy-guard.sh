@@ -9,12 +9,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/gate"
-cp -R "$repo/.mise.toml" "$repo/config" "$tmp/gate/"
+cp -R "$repo/.mise.toml" "$repo/config" "$repo/scripts" "$tmp/gate/"
 cat >"$tmp/bin/kubectl" <<'STUB'
 #!/bin/sh
 echo "$KUBECONFIG $*" >>"$STUB_LOG"
 if [ "$1 $2" = "config view" ]; then
   printf '%s' "$STUB_SERVER"
+  exit "${STUB_RC:-0}"
 elif [ "$*" = "apply -f -" ]; then
   cat >/dev/null
 fi
@@ -28,7 +29,7 @@ in_scratch() {
     MISE_TRUSTED_CONFIG_PATHS="$tmp" MISE_DISABLE_TOOLS=zig MISE_OFFLINE=1 \
     MISE_SYSTEM_DIR="$tmp/home/system" MISE_CEILING_PATHS="$tmp" \
     KUBECONFIG=/inherited/other.conf \
-    STUB_LOG="$tmp/log" STUB_SERVER="${server:-}" \
+    STUB_LOG="$tmp/log" STUB_SERVER="${server:-}" STUB_RC="${rc:-0}" \
     "$mise" -C "$tmp/gate" "$@"
 }
 
@@ -45,9 +46,10 @@ fail() {
 }
 
 for server in https://other.example:443 https://192.168.40.10:6443.evil.example ""; do
-  for task in deploy delete redeploy; do
+  for task in deploy delete redeploy full-deploy "--skip-deps deploy" "-c deploy" "-c delete" "-c redeploy" "-c full-deploy"; do
     : >"$tmp/log"
-    if in_scratch run "$task" >"$tmp/out" 2>&1; then
+    # shellcheck disable=SC2086
+    if in_scratch run $task >"$tmp/out" 2>&1; then
       fail "$task accepted API server '$server'"
     fi
     grep -q "Refusing: kubectl points at" "$tmp/out" || fail "$task failed for another reason"
@@ -59,7 +61,11 @@ done
 
 server=https://192.168.40.10:6443
 : >"$tmp/log"
+if rc=1 in_scratch run deploy >"$tmp/out" 2>&1 || grep -qv " config view " "$tmp/log"; then
+  fail "deploy went on after kubectl failed"
+fi
+: >"$tmp/log"
 in_scratch run deploy >"$tmp/out" 2>&1 || fail "deploy refused the home cluster"
-grep -q "^/Users/hans/.kube/home.conf apply -f -$" "$tmp/log" || fail "deploy did not apply with the home kubeconfig"
+grep -q "^$tmp/home/.kube/home.conf apply -f -$" "$tmp/log" || fail "deploy did not apply with the home kubeconfig"
 
 echo "deploy guard ok"

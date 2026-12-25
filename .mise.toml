@@ -4,7 +4,7 @@ zig = "latest"
 [env]
 APP_NAME = "gate"
 REGISTRY_URL = "registry.intern.flaatten.org:5000"
-KUBECONFIG = "/Users/hans/.kube/home.conf"
+KUBECONFIG = "{{env.HOME}}/.kube/home.conf"
 
 [tasks.build]
 description = "Build binaries and Docker image"
@@ -32,21 +32,10 @@ run = """
   echo "Built and pushed: ${IMAGE}:${BUILD_TAG}"
 """
 
-[tasks.check-cluster]
-description = "Fail unless kubectl points at the home cluster"
-run = """
-  want="https://192.168.40.10:6443"
-  got=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}') || got=""
-  if [ "$got" != "$want" ]; then
-    echo "Refusing: kubectl points at '${got:-no cluster}', not $want (KUBECONFIG=$KUBECONFIG)" >&2
-    exit 1
-  fi
-"""
-
 [tasks.deploy]
 description = "Deploy to Kubernetes"
-depends = ["check-cluster"]
 run = """
+  scripts/check-cluster.sh || exit 1
   BUILD_TAG=$(cat .build-tag 2>/dev/null || echo "latest")
   IMAGE="${REGISTRY_URL}/${APP_NAME}:${BUILD_TAG}"
   echo "Deploying ${APP_NAME} with image ${IMAGE}..."
@@ -60,14 +49,15 @@ run = """
 [tasks.full-deploy]
 description = "Build and deploy"
 run = """
+  scripts/check-cluster.sh || exit 1
   mise run build
   mise run deploy
 """
 
 [tasks.redeploy]
 description = "Force redeploy (delete + deploy)"
-depends = ["check-cluster"]
 run = """
+  scripts/check-cluster.sh || exit 1
   mise run build
   kubectl delete deployment gate -n gate --ignore-not-found
   mise run deploy
@@ -92,8 +82,8 @@ run = "kubectl logs -n gate -l app=gate --tail=100 -f"
 
 [tasks.delete]
 description = "Delete all gate resources"
-depends = ["check-cluster"]
 run = """
+  scripts/check-cluster.sh || exit 1
   kubectl delete -f config/deployment.yaml --ignore-not-found
   kubectl delete -f config/networkpolicy.yaml --ignore-not-found
   kubectl delete -f config/certificates.yaml --ignore-not-found

@@ -121,7 +121,7 @@ mise run logs         # Tail logs
 mise run delete       # Remove all resources
 ```
 
-`deploy`, `redeploy` and `delete` stop before touching anything unless kubectl
+`deploy`, `full-deploy`, `redeploy` and `delete` stop before touching anything unless kubectl
 points at the home cluster (`https://192.168.40.10:6443`).
 
 ### Kubernetes Resources & RBAC
