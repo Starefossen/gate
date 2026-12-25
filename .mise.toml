@@ -4,6 +4,7 @@ zig = "latest"
 [env]
 APP_NAME = "gate"
 REGISTRY_URL = "registry.intern.flaatten.org:5000"
+KUBECONFIG = "/Users/hans/.kube/home.conf"
 
 [tasks.build]
 description = "Build binaries and Docker image"
@@ -31,8 +32,20 @@ run = """
   echo "Built and pushed: ${IMAGE}:${BUILD_TAG}"
 """
 
+[tasks.check-cluster]
+description = "Fail unless kubectl points at the home cluster"
+run = """
+  want="https://192.168.40.10:6443"
+  got=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}') || got=""
+  if [ "$got" != "$want" ]; then
+    echo "Refusing: kubectl points at '${got:-no cluster}', not $want (KUBECONFIG=$KUBECONFIG)" >&2
+    exit 1
+  fi
+"""
+
 [tasks.deploy]
 description = "Deploy to Kubernetes"
+depends = ["check-cluster"]
 run = """
   BUILD_TAG=$(cat .build-tag 2>/dev/null || echo "latest")
   IMAGE="${REGISTRY_URL}/${APP_NAME}:${BUILD_TAG}"
@@ -53,6 +66,7 @@ run = """
 
 [tasks.redeploy]
 description = "Force redeploy (delete + deploy)"
+depends = ["check-cluster"]
 run = """
   mise run build
   kubectl delete deployment gate -n gate --ignore-not-found
@@ -78,6 +92,7 @@ run = "kubectl logs -n gate -l app=gate --tail=100 -f"
 
 [tasks.delete]
 description = "Delete all gate resources"
+depends = ["check-cluster"]
 run = """
   kubectl delete -f config/deployment.yaml --ignore-not-found
   kubectl delete -f config/networkpolicy.yaml --ignore-not-found
@@ -86,7 +101,7 @@ run = """
 
 [tasks.test]
 description = "Run unit tests"
-run = "cargo test"
+run = "cargo test && tests/deploy-guard.sh"
 
 [tasks.fix]
 description = "Run all auto-fixers (fmt)"
@@ -98,7 +113,7 @@ run = "cargo update --dry-run"
 
 [tasks.check]
 description = "Run all quality checks (test, fmt)"
-run = "cargo test && cargo fmt --check"
+run = "cargo test && tests/deploy-guard.sh && cargo fmt --check"
 
 [tasks.clean]
 description = "Clean build artifacts"

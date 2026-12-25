@@ -121,6 +121,9 @@ mise run logs         # Tail logs
 mise run delete       # Remove all resources
 ```
 
+`deploy`, `redeploy` and `delete` stop before touching anything unless kubectl
+points at the home cluster (`https://192.168.40.10:6443`).
+
 ### Kubernetes Resources & RBAC
 
 The deployment creates:
@@ -144,7 +147,7 @@ Gate avoids cluster-wide secrets access:
 ## Development
 
 ```bash
-cargo test            # Run unit and integration tests (70 tests)
+cargo test            # Run unit and integration tests
 cargo check           # Type check
 cargo clippy          # Lint checks
 cargo fmt --check     # Code style check
@@ -166,6 +169,7 @@ src/
 
 - **Pure Rust, zero C dependencies** — builds on distroless base image
 - **L7 TLS termination** — terminates client TLS, validates Host == SNI (421 on mismatch), and re-encrypts upstream to Kourier
+- **X25519 first** — clients that offer X25519 get it; others can still use P-384 or P-256. rustls ranks P-384 above X25519 regardless of provider order, so `proxy.rs` picks the server config from the ClientHello
 - **Annotation-driven** — no config files or restart needed to change exposed services
 - Shared `Allowlist` and `CertStore` connect controller to proxies
 

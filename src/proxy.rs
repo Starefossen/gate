@@ -12,11 +12,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::NamedGroup;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::server::TlsStream;
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 use tracing::{debug, info, warn};
@@ -193,6 +195,66 @@ impl Drop for StreamGuard {
     }
 }
 
+/// The ring provider with X25519 as its first key exchange group. Ring has no
+/// post-quantum groups, which is why rustls marks its constructor deprecated.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != NamedGroup::X25519);
+    provider
+}
+
+fn server_tls_config(
+    provider: rustls::crypto::CryptoProvider,
+    cert_resolver: Arc<DynamicCertResolver>,
+) -> Arc<rustls::ServerConfig> {
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_no_client_auth()
+        .with_cert_resolver(cert_resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+/// Picks the server config from the groups the client offers. rustls ignores
+/// the provider's group order on the server side and ranks P-384 above X25519,
+/// so X25519 only wins when it is the only group to choose from.
+#[derive(Clone)]
+struct ServerTlsConfigs {
+    x25519: Arc<rustls::ServerConfig>,
+    all_groups: Arc<rustls::ServerConfig>,
+}
+
+impl ServerTlsConfigs {
+    fn new(cert_resolver: Arc<DynamicCertResolver>) -> Self {
+        let mut x25519_only = crypto_provider();
+        x25519_only
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::X25519);
+        Self {
+            x25519: server_tls_config(x25519_only, cert_resolver.clone()),
+            all_groups: server_tls_config(crypto_provider(), cert_resolver),
+        }
+    }
+
+    async fn accept(&self, stream: TcpStream) -> io::Result<TlsStream<TcpStream>> {
+        let start = LazyConfigAcceptor::new(Default::default(), stream).await?;
+        let offers_x25519 = start
+            .client_hello()
+            .named_groups()
+            .is_some_and(|groups| groups.contains(&NamedGroup::X25519));
+        let config = if offers_x25519 {
+            &self.x25519
+        } else {
+            &self.all_groups
+        };
+        start.into_stream(config.clone()).await
+    }
+}
+
 pub fn default_upstream_tls_config() -> Arc<rustls::ClientConfig> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -201,7 +263,9 @@ pub fn default_upstream_tls_config() -> Arc<rustls::ClientConfig> {
         let _ = root_store.add(cert);
     }
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_root_certificates(root_store)
             .with_no_client_auth(),
     )
@@ -264,11 +328,7 @@ pub async fn run_tls_proxy_with_options(
     let listener = TcpListener::bind(&listen_addr).await?;
     info!(addr = listen_addr, "tls proxy listening");
 
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(cert_resolver);
-    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let tls_configs = ServerTlsConfigs::new(cert_resolver);
 
     let upstream_target = format!("{upstream_host}:{upstream_port}");
     let upstream_client =
@@ -280,7 +340,7 @@ pub async fn run_tls_proxy_with_options(
             warn!(peer = %peer, "connection limit reached, dropping");
             continue;
         };
-        let tls_acceptor = tls_acceptor.clone();
+        let tls_configs = tls_configs.clone();
         let allowlist = allowlist.clone();
         let upstream_client = upstream_client.clone();
         let options = options.clone();
@@ -289,7 +349,7 @@ pub async fn run_tls_proxy_with_options(
             if let Err(e) = handle_tls_connection(
                 stream,
                 peer,
-                tls_acceptor,
+                tls_configs,
                 allowlist,
                 upstream_client,
                 options,
@@ -306,14 +366,14 @@ pub async fn run_tls_proxy_with_options(
 async fn handle_tls_connection(
     stream: TcpStream,
     peer: SocketAddr,
-    tls_acceptor: TlsAcceptor,
+    tls_configs: ServerTlsConfigs,
     allowlist: Allowlist,
     upstream_client: ClientType<Incoming>,
     options: ProxyOptions,
     permit: ConnPermit,
 ) -> io::Result<()> {
     let permit = Arc::new(permit);
-    let tls_stream = match timeout(options.handshake_timeout, tls_acceptor.accept(stream)).await {
+    let tls_stream = match timeout(options.handshake_timeout, tls_configs.accept(stream)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             debug!(peer = %peer, error = %e, "tls handshake rejected or failed");
@@ -907,6 +967,8 @@ pub async fn run_health_server(
 mod tests {
     use super::*;
     use http_body_util::Empty;
+    use rustls::HandshakeKind;
+    use tokio_rustls::TlsAcceptor;
 
     #[test]
     fn origin_path_rejects_non_origin_targets() {
@@ -1276,6 +1338,121 @@ mod tests {
     // =========================================================
     // Integration tests: TLS Termination & Domain-Fronting (Req 6)
     // =========================================================
+
+    fn self_signed(name: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (cert, key)
+    }
+
+    fn client_offering(
+        groups: &[NamedGroup],
+        version: &'static rustls::SupportedProtocolVersion,
+        cert: &rcgen::Certificate,
+    ) -> tokio_rustls::TlsConnector {
+        let mut provider = crypto_provider();
+        provider.kx_groups = groups
+            .iter()
+            .map(|name| {
+                *provider
+                    .kx_groups
+                    .iter()
+                    .find(|group| group.name() == *name)
+                    .unwrap()
+            })
+            .collect();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn server_negotiates_x25519_first_and_keeps_every_group() {
+        use NamedGroup::{X25519, secp256r1, secp384r1};
+        use rustls::version::{TLS12, TLS13};
+
+        let host = "allowed.example.com";
+        let (cert, key) = self_signed(host);
+        let mut store = cert::CertStore::new();
+        store.set_allowlist(HashSet::from([host.to_string()]));
+        store
+            .add_cert(
+                "default/allowed",
+                cert.pem().as_bytes(),
+                key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        let resolver = Arc::new(DynamicCertResolver::new(
+            Arc::new(std::sync::RwLock::new(store)),
+            make_allowlist(vec![host]),
+        ));
+        let configs = ServerTlsConfigs::new(resolver);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        for (offered, expected) in [
+            (&[X25519, secp256r1, secp384r1][..], X25519),
+            (&[X25519, secp256r1], X25519),
+            (&[secp256r1, X25519], X25519),
+            (&[secp256r1], secp256r1),
+            (&[secp384r1], secp384r1),
+        ] {
+            for version in [&TLS13, &TLS12] {
+                let connector = client_offering(offered, version, &cert);
+                let name = rustls::pki_types::ServerName::try_from(host).unwrap();
+                let client = async {
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    connector.connect(name, tcp).await
+                };
+                let server = async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    configs.accept(tcp).await
+                };
+                let (client, server) = tokio::join!(client, server);
+                let (_client, server) = (client.unwrap(), server.unwrap());
+                let conn = server.get_ref().1;
+                assert_eq!(
+                    conn.negotiated_key_exchange_group().unwrap().name(),
+                    expected,
+                    "client offered {offered:?} over {version:?}"
+                );
+                if offered[0] == expected {
+                    assert_eq!(
+                        conn.handshake_kind(),
+                        Some(HandshakeKind::Full),
+                        "client offered {offered:?} over {version:?}: extra round trip"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_client_sends_x25519_key_share_first() {
+        let config = default_upstream_tls_config();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp384r1,
+                NamedGroup::secp256r1
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn test_tls_termination_and_domain_fronting_defense() {
