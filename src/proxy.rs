@@ -1348,9 +1348,28 @@ mod tests {
         (cert, key)
     }
 
+    fn server_configs(host: &str) -> (rcgen::Certificate, ServerTlsConfigs) {
+        let (cert, key) = self_signed(host);
+        let mut store = cert::CertStore::new();
+        store.set_allowlist(HashSet::from([host.to_string()]));
+        store
+            .add_cert(
+                "default/allowed",
+                cert.pem().as_bytes(),
+                key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        let resolver = Arc::new(DynamicCertResolver::new(
+            Arc::new(std::sync::RwLock::new(store)),
+            make_allowlist(vec![host]),
+        ));
+        (cert, ServerTlsConfigs::new(resolver))
+    }
+
     fn client_offering(
         groups: &[NamedGroup],
         version: &'static rustls::SupportedProtocolVersion,
+        alpn: &[&[u8]],
         cert: &rcgen::Certificate,
     ) -> tokio_rustls::TlsConnector {
         let mut provider = crypto_provider();
@@ -1366,35 +1385,22 @@ mod tests {
             .collect();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[version])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
         tokio_rustls::TlsConnector::from(Arc::new(config))
     }
 
     #[tokio::test]
-    async fn server_negotiates_x25519_first_and_keeps_every_group() {
+    async fn server_negotiates_x25519_first_and_keeps_every_group_and_alpn() {
         use NamedGroup::{X25519, secp256r1, secp384r1};
         use rustls::version::{TLS12, TLS13};
 
         let host = "allowed.example.com";
-        let (cert, key) = self_signed(host);
-        let mut store = cert::CertStore::new();
-        store.set_allowlist(HashSet::from([host.to_string()]));
-        store
-            .add_cert(
-                "default/allowed",
-                cert.pem().as_bytes(),
-                key.serialize_pem().as_bytes(),
-            )
-            .unwrap();
-        let resolver = Arc::new(DynamicCertResolver::new(
-            Arc::new(std::sync::RwLock::new(store)),
-            make_allowlist(vec![host]),
-        ));
-        let configs = ServerTlsConfigs::new(resolver);
+        let (cert, configs) = server_configs(host);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1405,8 +1411,13 @@ mod tests {
             (&[secp256r1], secp256r1),
             (&[secp384r1], secp384r1),
         ] {
-            for version in [&TLS13, &TLS12] {
-                let connector = client_offering(offered, version, &cert);
+            for (version, alpn, expected_alpn) in [
+                (&TLS13, &[&b"http/1.1"[..], b"h2"][..], &b"h2"[..]),
+                (&TLS13, &[b"http/1.1"], b"http/1.1"),
+                (&TLS12, &[b"http/1.1", b"h2"], b"h2"),
+                (&TLS12, &[b"http/1.1"], b"http/1.1"),
+            ] {
+                let connector = client_offering(offered, version, alpn, &cert);
                 let name = rustls::pki_types::ServerName::try_from(host).unwrap();
                 let client = async {
                     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1424,6 +1435,11 @@ mod tests {
                     expected,
                     "client offered {offered:?} over {version:?}"
                 );
+                assert_eq!(
+                    conn.alpn_protocol(),
+                    Some(expected_alpn),
+                    "ALPN for a client offering {offered:?} over {version:?}"
+                );
                 if offered[0] == expected {
                     assert_eq!(
                         conn.handshake_kind(),
@@ -1432,6 +1448,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_is_closed_and_releases_its_permit() {
+        let host = "allowed.example.com";
+        let (cert, configs) = server_configs(host);
+        let client_config =
+            client_offering(&[NamedGroup::X25519], &rustls::version::TLS13, &[], &cert)
+                .config()
+                .clone();
+        let name = rustls::pki_types::ServerName::try_from(host).unwrap();
+        let mut client = rustls::ClientConnection::new(client_config, name).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limiter = ConnLimiter::new(1, 1);
+        let handshake_timeout = Duration::from_millis(200);
+
+        // The last case stalls after the server has answered the ClientHello.
+        for sent in [&[][..], &hello[..hello.len() / 2], &hello] {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(sent).await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let start = std::time::Instant::now();
+            let connection = handle_tls_connection(
+                stream,
+                peer,
+                configs.clone(),
+                make_allowlist(vec![host]),
+                upstream::create_upstream_client(
+                    "127.0.0.1:9".into(),
+                    default_upstream_tls_config(),
+                ),
+                ProxyOptions {
+                    handshake_timeout,
+                    ..ProxyOptions::default()
+                },
+                limiter.try_acquire(peer.ip()).unwrap(),
+            );
+            timeout(Duration::from_secs(5), connection)
+                .await
+                .unwrap_or_else(|_| panic!("still open after {} bytes", sent.len()))
+                .unwrap();
+            assert!(start.elapsed() >= handshake_timeout, "closed too early");
+            assert!(limiter.try_acquire(peer.ip()).is_some(), "permit leaked");
+
+            let mut reply = Vec::new();
+            tcp.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(!reply.is_empty(), sent.len() == hello.len());
         }
     }
 
