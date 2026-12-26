@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::{WatchStreamExt, watcher};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::Allowlist;
@@ -11,12 +13,18 @@ use crate::cert::CertStore;
 
 const ANNOTATION_KEY: &str = "gate.flaatten.org/expose";
 
-/// Watch health, tracked per watcher (services, domain mappings, secrets).
-/// When any one of them has been failing (or not yet connected) for too long,
-/// the allowlist or cert store may be stale and gate stops reporting ready.
-/// One watcher's events never clear another's failure.
+/// How often each watcher is dropped and restarted with a full list. An idle
+/// watch and a hung one look the same from here; a completed list does not.
+const RELIST_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Age after which the last confirmed state counts as stale.
+const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// When each watcher (services, domain mappings, secrets) last completed a
+/// full list from the Kubernetes API. Nothing else counts as confirmation.
+#[derive(Default)]
 pub struct SyncStatus {
-    failing_since: std::sync::Mutex<[Option<std::time::Instant>; WATCHERS]>,
+    confirmed: std::sync::Mutex<[Option<Instant>; WATCHERS]>,
 }
 
 const WATCHERS: usize = 3;
@@ -24,29 +32,25 @@ const SERVICES: usize = 0;
 const MAPPINGS: usize = 1;
 const SECRETS: usize = 2;
 
-impl Default for SyncStatus {
-    fn default() -> Self {
-        Self {
-            failing_since: std::sync::Mutex::new([Some(std::time::Instant::now()); WATCHERS]),
-        }
-    }
-}
-
 impl SyncStatus {
-    pub fn ok(&self, watcher: usize) {
-        self.failing_since.lock().unwrap()[watcher] = None;
+    fn confirm(&self, watcher: usize) {
+        self.confirmed.lock().unwrap()[watcher] = Some(Instant::now());
     }
 
-    pub fn err(&self, watcher: usize) {
-        self.failing_since.lock().unwrap()[watcher].get_or_insert_with(std::time::Instant::now);
+    /// Time since the watcher that is furthest behind was last confirmed.
+    /// `None` until every watcher has completed its first list.
+    pub fn age(&self) -> Option<Duration> {
+        let confirmed = *self.confirmed.lock().unwrap();
+        confirmed
+            .into_iter()
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .map(|t| t.elapsed())
+            .max()
     }
 
-    pub fn is_stale(&self, max: std::time::Duration) -> bool {
-        self.failing_since
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t.is_some_and(|t| t.elapsed() > max))
+    pub fn is_fresh(&self) -> bool {
+        self.age().is_some_and(|age| age <= STALE_AFTER)
     }
 }
 
@@ -236,6 +240,21 @@ impl ControllerEvent {
             Self::Secret(_) => SECRETS,
         }
     }
+
+    fn completes_list(&self) -> bool {
+        matches!(
+            self,
+            Self::Service(watcher::Event::InitDone)
+                | Self::DomainMapping(watcher::Event::InitDone)
+                | Self::Secret(watcher::Event::InitDone)
+        )
+    }
+}
+
+/// Runs a watcher, replacing it with a new one every `RELIST_EVERY`.
+fn relisting<S: futures::Stream>(watch: impl FnMut() -> S) -> impl futures::Stream<Item = S::Item> {
+    futures::stream::repeat_with(watch)
+        .flat_map(|watch| watch.take_until(tokio::time::sleep(RELIST_EVERY)))
 }
 
 fn watch_custom(
@@ -246,7 +265,7 @@ fn watch_custom(
 ) -> impl futures::Stream<Item = Result<watcher::Event<DynamicObject>, watcher::Error>> {
     let gvk = GroupVersionKind::gvk(group, version, kind);
     let api: Api<DynamicObject> = Api::all_with(client, &ApiResource::from_gvk(&gvk));
-    watcher(api, watcher::Config::default()).default_backoff()
+    relisting(move || watcher(api.clone(), watcher::Config::default()).default_backoff())
 }
 
 pub fn apply_secret(store: &mut CertStore, secret: &k8s_openapi::api::core::v1::Secret) {
@@ -313,7 +332,17 @@ pub async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = kube::Client::try_default().await?;
     let gate_ns = std::env::var("GATE_NAMESPACE").unwrap_or_else(|_| "gate".to_string());
+    watch(client, &gate_ns, allowlist, cert_store, sync).await;
+    Ok(())
+}
 
+async fn watch(
+    client: kube::Client,
+    gate_ns: &str,
+    allowlist: Allowlist,
+    cert_store: Arc<std::sync::RwLock<CertStore>>,
+    sync: Arc<SyncStatus>,
+) {
     info!(
         gate_namespace = %gate_ns,
         "watching Knative Services, DomainMappings, and namespaced TLS Secrets"
@@ -332,12 +361,12 @@ pub async fn run(
     .map_err(|e| (MAPPINGS, e));
 
     let secrets_api: Api<k8s_openapi::api::core::v1::Secret> =
-        Api::namespaced(client.clone(), &gate_ns);
+        Api::namespaced(client.clone(), gate_ns);
     let secrets_config = watcher::Config::default().fields("type=kubernetes.io/tls");
-    let secrets = watcher(secrets_api, secrets_config)
-        .default_backoff()
-        .map_ok(ControllerEvent::Secret)
-        .map_err(|e| (SECRETS, e));
+    let secrets =
+        relisting(move || watcher(secrets_api.clone(), secrets_config.clone()).default_backoff())
+            .map_ok(ControllerEvent::Secret)
+            .map_err(|e| (SECRETS, e));
 
     let stream = futures::stream::select(futures::stream::select(services, mappings), secrets);
     tokio::pin!(stream);
@@ -347,17 +376,14 @@ pub async fn run(
 
     while let Some(item) = stream.next().await {
         let event = match item {
-            Ok(e) => {
-                sync.ok(e.watcher());
-                e
-            }
+            Ok(e) => e,
             Err((watcher, err)) => {
-                sync.err(watcher);
                 warn!(watcher, error = %err, "watcher error, continuing with backoff");
                 continue;
             }
         };
 
+        let confirms = event.completes_list().then(|| event.watcher());
         match event {
             ControllerEvent::Service(e) => {
                 if states[0].apply(e) {
@@ -375,63 +401,193 @@ pub async fn run(
                 secret_state.apply(&cert_store, e);
             }
         }
+        if let Some(watcher) = confirms {
+            sync.confirm(watcher);
+        }
     }
 
     warn!("watcher stream ended unexpectedly");
-    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response};
     use kube::api::ObjectMeta;
+    use kube::client::Body;
 
     use super::*;
 
-    #[test]
-    fn sync_status_goes_stale_and_recovers() {
-        use std::time::Duration;
-        let all_ok = |s: &SyncStatus| (0..WATCHERS).for_each(|w| s.ok(w));
-
-        let s = SyncStatus::default();
-        assert!(!s.is_stale(Duration::from_secs(60)));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(s.is_stale(Duration::from_millis(1)));
-        all_ok(&s);
-        assert!(!s.is_stale(Duration::ZERO));
-        s.err(SERVICES);
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(s.is_stale(Duration::from_millis(1)));
-        assert!(!s.is_stale(Duration::from_secs(60)));
-        s.ok(SERVICES);
-        assert!(!s.is_stale(Duration::from_millis(1)));
+    pub(crate) fn confirm_all(sync: &SyncStatus) {
+        (0..WATCHERS).for_each(|w| sync.confirm(w));
     }
 
-    #[test]
-    fn sync_status_is_not_ready_until_every_watcher_connects() {
-        let s = SyncStatus::default();
-        s.ok(SERVICES);
-        s.ok(SECRETS);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(s.is_stale(std::time::Duration::from_millis(1)));
-        s.ok(MAPPINGS);
-        assert!(!s.is_stale(std::time::Duration::ZERO));
+    pub(crate) fn confirm_all_but_one(sync: &SyncStatus) {
+        (1..WATCHERS).for_each(|w| sync.confirm(w));
     }
 
-    #[test]
-    fn sync_status_dead_watcher_is_not_hidden_by_others() {
-        let s = SyncStatus::default();
-        (0..WATCHERS).for_each(|w| s.ok(w));
-        s.err(MAPPINGS);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        s.ok(SERVICES);
-        s.ok(SECRETS);
-        assert!(s.is_stale(std::time::Duration::from_millis(1)));
-        s.err(MAPPINGS);
-        assert!(s.is_stale(std::time::Duration::from_millis(1)));
-        s.ok(MAPPINGS);
-        assert!(!s.is_stale(std::time::Duration::ZERO));
+    #[tokio::test(start_paused = true)]
+    async fn age_follows_the_watcher_furthest_behind() {
+        let sync = SyncStatus::default();
+        confirm_all_but_one(&sync);
+        assert_eq!(sync.age(), None);
+        assert!(!sync.is_fresh());
+
+        confirm_all(&sync);
+        tokio::time::advance(STALE_AFTER).await;
+        assert!(sync.is_fresh());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        confirm_all_but_one(&sync);
+        assert!(!sync.is_fresh());
+        sync.confirm(0);
+        assert!(sync.is_fresh());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Up,
+        Failing,
+        Hanging,
+    }
+
+    /// An in-process Kubernetes API. Watches connect and then stay silent.
+    #[derive(Clone)]
+    struct FakeApi(Arc<Mutex<(Mode, Vec<DynamicObject>)>>);
+
+    impl FakeApi {
+        fn set(&self, mode: Mode, services: Vec<DynamicObject>) {
+            *self.0.lock().unwrap() = (mode, services);
+        }
+
+        async fn respond(
+            self,
+            req: Request<Body>,
+        ) -> Result<
+            Response<http_body_util::combinators::BoxBody<Bytes, std::io::Error>>,
+            std::io::Error,
+        > {
+            let (mode, services) = self.0.lock().unwrap().clone();
+            match mode {
+                Mode::Up => {}
+                Mode::Failing => return Err(std::io::Error::other("connection refused")),
+                Mode::Hanging => std::future::pending().await,
+            }
+            if req.uri().query().unwrap_or("").contains("watch=true") {
+                let silent = futures::stream::pending::<Result<hyper::body::Frame<Bytes>, _>>();
+                return Ok(Response::new(BodyExt::boxed(
+                    http_body_util::StreamBody::new(silent),
+                )));
+            }
+            let items = if req.uri().path().ends_with("/services") {
+                services
+            } else {
+                vec![]
+            };
+            let list = serde_json::json!({"metadata": {"resourceVersion": "1"}, "items": items});
+            Ok(Response::new(
+                Full::from(list.to_string()).map_err(|e| match e {}).boxed(),
+            ))
+        }
+    }
+
+    impl tower_service::Service<Request<Body>> for FakeApi {
+        type Response = Response<http_body_util::combinators::BoxBody<Bytes, std::io::Error>>;
+        type Error = std::io::Error;
+        type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Request<Body>) -> Self::Future {
+            Box::pin(self.clone().respond(req))
+        }
+    }
+
+    fn other_exposed() -> DynamicObject {
+        make_service(
+            "other",
+            "ns",
+            expose_annotation(),
+            Some("https://other.ns.fn.flaatten.org"),
+        )
+    }
+
+    fn start(mode: Mode, services: Vec<DynamicObject>) -> (FakeApi, Allowlist, Arc<SyncStatus>) {
+        let fake = FakeApi(Arc::new(Mutex::new((mode, services))));
+        let client = kube::Client::new(fake.clone(), "gate");
+        let allowlist = Allowlist::default();
+        let sync = Arc::new(SyncStatus::default());
+        let (hosts, status) = (allowlist.clone(), sync.clone());
+        tokio::spawn(async move {
+            let certs = Arc::new(std::sync::RwLock::new(CertStore::new()));
+            watch(client, "gate", hosts, certs, status).await;
+        });
+        (fake, allowlist, sync)
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_but_healthy_watch_stays_fresh() {
+        let (_api, _, sync) = start(Mode::Up, vec![exposed()]);
+        tokio::time::sleep(MINUTE).await;
+        for _ in 0..120 {
+            assert!(sync.age().unwrap() <= RELIST_EVERY + MINUTE);
+            tokio::time::sleep(MINUTE).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outage_keeps_the_allowlist_and_goes_stale_until_reconnect() {
+        for outage in [Mode::Failing, Mode::Hanging] {
+            let (api, allowlist, sync) = start(Mode::Up, vec![exposed()]);
+            tokio::time::sleep(MINUTE).await;
+            let known = HashSet::from([HOST.to_string()]);
+            assert_eq!(*allowlist.read().await, known);
+
+            api.set(outage, vec![other_exposed()]);
+            tokio::time::sleep(STALE_AFTER + MINUTE).await;
+            assert!(!sync.is_fresh());
+            assert!(sync.age().is_some(), "an outage must not undo readiness");
+            assert_eq!(*allowlist.read().await, known);
+
+            api.set(Mode::Up, vec![]);
+            tokio::time::sleep(RELIST_EVERY + MINUTE).await;
+            assert!(sync.is_fresh());
+            assert!(allowlist.read().await.is_empty(), "removal applies");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_contact_with_the_api_is_never_a_sync() {
+        for outage in [Mode::Failing, Mode::Hanging] {
+            let (_api, allowlist, sync) = start(outage, vec![exposed()]);
+            tokio::time::sleep(60 * MINUTE).await;
+            assert_eq!(sync.age(), None);
+            assert!(allowlist.read().await.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_counts_only_after_the_allowlist_is_updated() {
+        let (_api, allowlist, sync) = start(Mode::Up, vec![exposed()]);
+        let blocked = allowlist.read().await;
+        tokio::time::sleep(MINUTE).await;
+        // Either list may be the one that is blocked, and age() is None in both cases.
+        let confirmed = *sync.confirmed.lock().unwrap();
+        assert_eq!((confirmed[SERVICES], confirmed[MAPPINGS]), (None, None));
+        drop(blocked);
+        tokio::time::sleep(MINUTE).await;
+        assert!(sync.age().is_some());
+        assert!(allowlist.read().await.contains(HOST));
     }
 
     fn make_service(

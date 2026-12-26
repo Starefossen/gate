@@ -4,7 +4,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use gate::cert::{CertStore, DynamicCertResolver};
-use gate::{Allowlist, controller, proxy};
+use gate::{Allowlist, controller, heartbeat, proxy};
 
 #[tokio::main]
 async fn main() {
@@ -60,11 +60,22 @@ async fn main() {
     let http_proxy = proxy::run_http_redirect(http_listen, allowlist.clone(), limiter);
 
     let sync = Arc::new(controller::SyncStatus::default());
-    let health = proxy::run_health_server(
-        health_listen,
-        sync.clone(),
-        std::time::Duration::from_secs(env_usize("SYNC_STALE_SECS", 300) as u64),
-    );
+    let health = proxy::run_health_server(health_listen, sync.clone());
+
+    let heartbeat = match heartbeat::Heartbeat::new(
+        &std::env::var("HEARTBEAT_URL").unwrap_or_default(),
+        &std::env::var("HEARTBEAT_TOKEN").unwrap_or_default(),
+        proxy::default_upstream_tls_config(),
+    ) {
+        Ok(heartbeat) => heartbeat,
+        Err(e) => {
+            tracing::error!(error = e, "heartbeat disabled");
+            None
+        }
+    };
+    if let Some(heartbeat) = heartbeat {
+        tokio::spawn(heartbeat.run(sync.clone()));
+    }
 
     let controller = controller::run(allowlist.clone(), cert_store.clone(), sync);
 
