@@ -1,5 +1,6 @@
 pub mod cert;
 pub mod controller;
+pub mod heartbeat;
 pub mod proxy;
 pub mod sni;
 pub mod upstream;

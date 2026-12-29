@@ -59,12 +59,33 @@ Details (moved from the home repo's RFC 001 and `AGENTS.md`):
 | `MAX_CONN_PER_IP` | `50`                       | Per-client-IP concurrent connection cap |
 | `HEALTH_LISTEN` | `0.0.0.0:9090`               | Health check endpoint         |
 | `REQUEST_TIMEOUT_SECS` | `120`                 | Deadline for upstream response headers, counted from when the request is forwarded. Includes the time the client spends sending the request body |
+| `HEARTBEAT_URL` | unset (off)                  | HTTPS URL that receives a `POST` every minute while the allowlist is fresh, for a dead-man check. See [Kubernetes API outages](#kubernetes-api-outages) |
+| `HEARTBEAT_TOKEN` | unset                      | Bearer token for `HEARTBEAT_URL`; required when the URL is set |
 | `RUST_LOG`      | `gate=info`                  | Log level filter              |
 
 `REQUEST_TIMEOUT_SECS` caps how long an upload may take: a request whose body is
 still being sent when the deadline passes is aborted with 504. Raise it before
 exposing an app that accepts large uploads (size it for the largest file over the
 slowest expected uplink), and keep it at or below the Knative revision timeout.
+
+### Kubernetes API outages
+
+When the Kubernetes API is unavailable, Gate keeps serving the last known
+allowlist. No host is added, and removals apply once the API answers again.
+
+Gate restarts each watch with a full list every 5 minutes. A completed list is
+the only thing that counts as confirmation, so a quiet watch stays fresh and one
+that hangs without an error does not.
+
+- `/ready` on `HEALTH_LISTEN` returns 503 until services, domain mappings and
+  secrets have all been listed once. After that it stays 200, with the time since
+  the last confirmation in the body: `allowlist_age_seconds 42`.
+- With `HEARTBEAT_URL` set, Gate posts to it every minute as long as the last
+  confirmation is at most 15 minutes old. Alert when the posts stop. The URL can
+  be a Gatus external endpoint:
+  `https://gatus.example.org/api/v1/endpoints/<group>_<name>/external?success=true`.
+  An invalid URL or a missing token is logged as an error and turns the heartbeat
+  off; the proxy still starts.
 
 ## Exposing a Service
 
@@ -162,6 +183,7 @@ src/
 ├── lib.rs          # Crate root — module declarations and shared Allowlist
 ├── cert.rs         # Dynamic certificate store, SNI resolver, and X.509 SAN parser
 ├── upstream.rs     # Upstream TLS connector and connection pool for Kourier
+├── heartbeat.rs    # Dead-man POST while the allowlist is fresh
 ├── proxy.rs        # TLS termination, L7 host validation, HTTP redirect, health
 ├── sni.rs          # TLS ClientHello SNI parser (legacy helper and tests)
 └── controller.rs   # Knative Service/DomainMapping/Secret watcher and hot-reload

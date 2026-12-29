@@ -197,7 +197,7 @@ impl Drop for StreamGuard {
 
 /// The ring provider with X25519 as its first key exchange group. Ring has no
 /// post-quantum groups, which is why rustls marks its constructor deprecated.
-fn crypto_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     provider
@@ -936,12 +936,29 @@ fn extract_http_host(data: &[u8]) -> Option<String> {
     None
 }
 
-/// `/` is liveness and always 200. `/ready` returns 503 once the controller
-/// has gone `max_stale` without a successful watch event.
+/// `/` is liveness and always 200. `/ready` is 503 until the first complete
+/// sync and 200 from then on: gate keeps serving the last known allowlist
+/// through a Kubernetes API outage, so staleness is reported in the body only.
+fn health_response(req: &[u8], sync: &crate::controller::SyncStatus) -> String {
+    let (status, body) = if !req.starts_with(b"GET /ready ") {
+        ("200 OK", "ok".to_string())
+    } else if let Some(age) = sync.age() {
+        (
+            "200 OK",
+            format!("allowlist_age_seconds {}\n", age.as_secs()),
+        )
+    } else {
+        ("503 Service Unavailable", "not synced\n".to_string())
+    };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 pub async fn run_health_server(
     listen_addr: String,
     sync: Arc<crate::controller::SyncStatus>,
-    max_stale: Duration,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
     info!(addr = listen_addr, "health server listening");
@@ -952,13 +969,8 @@ pub async fn run_health_server(
         tokio::spawn(async move {
             let mut buf = vec![0u8; 1024];
             let n = stream.read(&mut buf).await.unwrap_or(0);
-            let ready_req = buf[..n].starts_with(b"GET /ready ");
-            let response: &[u8] = if ready_req && sync.is_stale(max_stale) {
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\n\r\nstale"
-            } else {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-            };
-            let _ = stream.write_all(response).await;
+            let response = health_response(&buf[..n], &sync);
+            let _ = stream.write_all(response.as_bytes()).await;
         });
     }
 }
@@ -1307,6 +1319,24 @@ mod tests {
         let n = client.read(&mut buf).await.unwrap();
         let response = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_waits_for_the_first_sync_and_survives_an_outage() {
+        use crate::controller::tests::{confirm_all, confirm_all_but_one};
+        let ready = |sync: &_| health_response(b"GET /ready HTTP/1.1\r\n\r\n", sync);
+        let sync = crate::controller::SyncStatus::default();
+
+        assert!(ready(&sync).starts_with("HTTP/1.1 503 "));
+        confirm_all_but_one(&sync);
+        assert!(ready(&sync).starts_with("HTTP/1.1 503 "));
+        assert!(health_response(b"GET / HTTP/1.1\r\n\r\n", &sync).starts_with("HTTP/1.1 200 "));
+
+        confirm_all(&sync);
+        tokio::time::advance(Duration::from_secs(86_400)).await;
+        let response = ready(&sync);
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.ends_with("\r\n\r\nallowlist_age_seconds 86400\n"));
     }
 
     #[tokio::test]
